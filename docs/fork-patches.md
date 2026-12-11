@@ -1,8 +1,8 @@
 # Fork patches — what `custom` carries on top of upstream
 
 `license.deckshot.app` builds from this fork's **`custom`** branch, which is upstream
-`tabloy/keygate`'s `main` plus the patch set below. **Currently tracking upstream v0.1.14** (merged
-2026-10-15; previously v0.1.13, 2026-10-14). The fork's own `main` is kept as a clean mirror of
+`tabloy/keygate`'s `main` plus the patch set below. **Currently tracking upstream v0.1.23** (upstream
+`main` at `90bf7f4`, six commits past the tag, merged 2026-12-11; previously v0.1.20, 2026-11-12). The fork's own `main` is kept as a clean mirror of
 upstream, so `git log --oneline main..custom` is the authoritative, current list of deviations — this
 document is its annotated form: what each patch is, why it exists, and where the detail lives.
 
@@ -32,7 +32,10 @@ Grouped by area, newest first within each group. SHAs are the `custom` commits a
   config in `cmd/server/main.go`. `responseMeta` is therefore a method: new upstream call sites that use
   the bare `responseMeta()` function won't compile after a merge and need `s.` added (v0.1.11's
   activation-race path was one). v0.1.13 dropped the `entitlements` helper that sat beside it in
-  `license.go`; the merge keeps only our `responseMeta`. Files: `internal/service/license.go`, `cmd/server/main.go`.
+  `license.go`; the merge keeps only our `responseMeta`. v0.1.23 added an `email` field and a
+  `licenseSvc.SetEmail(...)` call beside ours, so both are kept, and three new upstream tests
+  (`trials_test.go`, `bruteforce_scope_test.go`, `lifecycle_signals_test.go`) needed the `""` baseURL
+  argument. Files: `internal/service/license.go`, `cmd/server/main.go`.
 
 - **`/license/verify` returns owner email + activation usage** — `b5e3d33` (2026-09-07).
   Adds `email`, `activations_used`, `max_activations` to the `VerifyResult` so an SDK client can show a

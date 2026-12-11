@@ -134,6 +134,13 @@ type Product struct {
 	Slug string `bun:",notnull,unique" json:"slug"`
 	Type string `bun:",notnull" json:"type"`
 
+	DeviceTrialEnforcement bool `bun:",notnull,default:false" json:"device_trial_enforcement"`
+	KeylessTrials          bool `bun:",notnull,default:false" json:"keyless_trials"`
+	// HasTrialHistory says the product has trial claims (one trial per
+	// device), set on the admin list so the history stays reachable
+	// after the limit is switched off. Not a column.
+	HasTrialHistory bool `bun:"-" json:"has_trial_history,omitempty"`
+
 	// LicensePrefix is the first segment of the keys this product
 	// issues, 2 to 8 uppercase letters or digits. Changing it applies
 	// to new keys only: keys are found by their whole value, so the
@@ -523,7 +530,8 @@ func (l *License) GraceDays() int {
 	if l.Plan == nil {
 		return 7
 	}
-	if l.Status == StatusTrialing && l.Plan.TrialFallbackPlanID != "" && l.StripeSubscriptionID == "" {
+	if l.Status == StatusTrialing && l.Plan.TrialFallbackPlanID != "" && l.StripeSubscriptionID == "" &&
+		l.SignupSource != SignupSourceKeyless {
 		return max(l.Plan.GraceDays, 1)
 	}
 	if l.Status == StatusTrialing && l.StripeSubscriptionID == "" {
@@ -564,9 +572,29 @@ const (
 	StatusRevoked   = "revoked"
 )
 
+// StatusFilterCurrent, as a license list's status filter, keeps the
+// licenses that have not ended: every status but EndedStatuses.
+const StatusFilterCurrent = "current"
+
+// EndedStatuses are the statuses a license ends in; the admin license
+// list leaves them out by default.
+var EndedStatuses = []string{StatusExpired, StatusCanceled, StatusRevoked}
+
 // SignupSourceSelf marks a licence claimed through self sign-up
 // (License.SignupSource).
 const SignupSourceSelf = "self_signup"
+
+// SignupSourceKeyless marks a keyless trial (POST /trial/start): no
+// owner and no key in the holder's hands, so it ends when it ends,
+// never moving to a fallback plan.
+const SignupSourceKeyless = "keyless_trial"
+
+// KeylessTrial reports whether l was issued as a keyless trial. Its app
+// holds no key, so it only works as a device activation of a standard
+// plan, and it is never put on a floating one, whatever its status: a
+// suspended or ended one can be reinstated or extended (see
+// store.GuardKeylessTrialsIn).
+func (l *License) KeylessTrial() bool { return l.SignupSource == SignupSourceKeyless }
 
 // Who suspended a licence (License.SuspendedBy).
 const (
@@ -1070,22 +1098,42 @@ func RenewedUpdatesUntil(current *time.Time, now time.Time, days int) time.Time 
 // rolling 24-hour window using it, so our sync job can call as
 // many times as it wants without double-counting.
 type MeteredBilling struct {
-	bun.BaseModel `bun:"table:metered_billing"`
-	ID            string     `bun:",pk" json:"id"`
-	LicenseID     string     `bun:",notnull" json:"license_id"`
-	Feature       string     `bun:",notnull" json:"feature"`
-	Quantity      int64      `bun:",notnull" json:"quantity"`
-	PeriodKey     string     `bun:",notnull" json:"period_key"`
-	Identifier    string     `bun:",notnull,default:''" json:"identifier,omitempty"`
-	Synced        bool       `bun:",notnull,default:false" json:"synced"`
-	SyncedAt      *time.Time `json:"synced_at,omitempty"`
-	ExternalID    string     `json:"external_id,omitempty"`
-	// Attempts counts the pushes to Stripe that failed. LastError
-	// records the most recent failure message so operators can debug
-	// stuck rows without tailing logs.
-	Attempts  int       `bun:",notnull,default:0" json:"attempts"`
-	LastError string    `bun:",notnull,default:''" json:"last_error,omitempty"`
-	CreatedAt time.Time `bun:",nullzero,default:now()" json:"created_at"`
+	bun.BaseModel `bun:"table:metered_events"`
+	ID            string `bun:",pk" json:"id"`
+	LicenseID     string `bun:",notnull" json:"license_id"`
+	Feature       string `bun:",notnull" json:"feature"`
+	Quantity      int64  `bun:",notnull" json:"quantity"`
+	PeriodKey     string `bun:",notnull" json:"period_key"`
+	Identifier    string `bun:",notnull,default:''" json:"identifier,omitempty"`
+	// StripeMeterEventName and StripeCustomerID are where the usage is
+	// billed: the meter and customer it was recorded against. Editing
+	// the entitlement or the license later does not move it. Empty on
+	// rows queued before they were kept, and the customer on usage
+	// recorded before the license had one: those are resolved from
+	// the license when the row syncs.
+	StripeMeterEventName string     `bun:",notnull,default:''" json:"stripe_meter_event_name,omitempty"`
+	StripeCustomerID     string     `bun:",notnull,default:''" json:"stripe_customer_id,omitempty"`
+	Synced               bool       `bun:",notnull,default:false" json:"synced"`
+	SyncedAt             *time.Time `json:"synced_at,omitempty"`
+	ExternalID           string     `json:"external_id,omitempty"`
+	// Attempts counts the pushes Stripe refused for this row itself; at
+	// the syncer's limit the row is no longer sent. A row given up on
+	// for another reason is set to the limit too. LastError records the
+	// most recent failure message so operators can debug stuck rows.
+	Attempts  int    `bun:",notnull,default:0" json:"attempts"`
+	LastError string `bun:",notnull,default:''" json:"last_error,omitempty"`
+	// NextAttemptAt: a row that failed is not sent again before then
+	// (nil: due now). UnknownSince: the first failure after which Stripe
+	// may have recorded the event anyway, counted from CreatedAt if
+	// earlier (rows from before the 20261204 migration are marked
+	// 'epoch'); see that migration.
+	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
+	UnknownSince  *time.Time `json:"unknown_since,omitempty"`
+	// IdempotencyGen picks the idempotency key the row is sent with: the
+	// identifier, or identifier-N after N pushes Stripe answered with a
+	// 5xx (which Stripe would otherwise replay for that key).
+	IdempotencyGen int       `bun:",notnull,default:0" json:"idempotency_gen"`
+	CreatedAt      time.Time `bun:",nullzero,default:now()" json:"created_at"`
 }
 
 // Webhook event constants
@@ -1111,6 +1159,12 @@ const (
 	EventReleasePublished        = "release.published"
 	EventReleaseYanked           = "release.yanked"
 	EventReleaseUnyanked         = "release.unyanked"
+	// Lifecycle signals: what a customer has not done yet, for an
+	// install to follow up on from its own tools.
+	EventLicenseNotActivated    = "license.not_activated"
+	EventActivationWentQuiet    = "activation.went_quiet"
+	EventActivationLimitReached = "activation.limit_reached"
+	EventSeatInvitePending      = "seat.invite_pending"
 )
 
 // WebhookEvents is every event a webhook can subscribe to. Delivery
@@ -1124,6 +1178,7 @@ var WebhookEvents = []string{
 	EventLicenseRevoked, EventLicensePaymentFailed, EventLicensePaymentRecovered,
 	EventLicenseQuantityChanged, EventQuotaWarning, EventQuotaExceeded,
 	EventSeatAdded, EventSeatRemoved, EventPlanChanged, EventReleasePublished, EventReleaseYanked, EventReleaseUnyanked,
+	EventLicenseNotActivated, EventActivationWentQuiet, EventActivationLimitReached, EventSeatInvitePending,
 }
 
 // IsValidWebhookEvent reports whether e is in WebhookEvents.

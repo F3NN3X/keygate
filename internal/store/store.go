@@ -737,15 +737,15 @@ func (s *Store) CreateLicense(ctx context.Context, l *model.License) error {
 // CreateLicenseWithSubscription creates a license and, for subscription/trial plans,
 // a subscription record in a single transaction to prevent orphan records.
 func (s *Store) CreateLicenseWithSubscription(ctx context.Context, l *model.License, plan *model.Plan) error {
-	return s.createLicenseWithSubscription(ctx, l, plan, nil)
+	return s.createLicenseWithSubscription(ctx, l, plan, nil, nil)
 }
 
 // createLicenseWithSubscription is CreateLicenseWithSubscription with
-// an optional guard, run on the transaction once the plan and product
-// rows are locked and before anything is written; an error from it
-// rolls the whole write back.
+// an optional guard after locking the plan and product, and an optional
+// callback after inserting the license and subscription. Both run in
+// the same transaction as the inserts.
 func (s *Store) createLicenseWithSubscription(ctx context.Context, l *model.License, plan *model.Plan,
-	guard func(ctx context.Context, tx bun.Tx) error) error {
+	guard, afterInsert func(ctx context.Context, tx bun.Tx) error) error {
 	if err := s.prepareLicenseForInsert(l); err != nil {
 		return err
 	}
@@ -864,6 +864,11 @@ func (s *Store) createLicenseWithSubscription(ctx context.Context, l *model.Lice
 		}
 	}
 
+	if afterInsert != nil {
+		if err := afterInsert(ctx, tx); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -1433,6 +1438,19 @@ func escapeLike(term string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(term)
 }
 
+// whereLicenseStatus filters a license query by status: one status, or
+// model.StatusFilterCurrent for the licenses that have not ended.
+func whereLicenseStatus(q *bun.SelectQuery, status string) *bun.SelectQuery {
+	switch status {
+	case "":
+		return q
+	case model.StatusFilterCurrent:
+		return q.Where("license.status NOT IN (?)", bun.In(model.EndedStatuses))
+	default:
+		return q.Where("license.status = ?", status)
+	}
+}
+
 func (s *Store) ListLicenses(ctx context.Context, f LicenseListFilter) ([]*model.License, int, error) {
 	sort := f.Sort
 	if sort.Expr == "" {
@@ -1444,9 +1462,7 @@ func (s *Store) ListLicenses(ctx context.Context, f LicenseListFilter) ([]*model
 	if f.ProductID != "" {
 		q = q.Where("license.product_id = ?", f.ProductID)
 	}
-	if f.Status != "" {
-		q = q.Where("license.status = ?", f.Status)
-	}
+	q = whereLicenseStatus(q, f.Status)
 	if f.ExternalCustomerID != "" {
 		q = q.Where("license.external_customer_id = ?", f.ExternalCustomerID)
 	}
@@ -1755,6 +1771,7 @@ func (s *Store) FindLicensesForExpiryReminder(ctx context.Context, from, to time
 		Relation("Product").
 		Relation("Plan").
 		Where("license.status IN ('active', 'trialing')").
+		Where("license.email <> ''"). // a keyless trial has no one to remind
 		Where("(COALESCE(license.stripe_subscription_id, '') = '' OR "+cancelStateSQL+" IS TRUE)").
 		Where("license.valid_until IS NOT NULL").
 		Where("license.valid_until >= ?", from).
@@ -2095,11 +2112,15 @@ var ErrNotificationClaimLost = errors.New("reminder claim taken over")
 // A claim taken over meanwhile rolls the insert back.
 func (s *Store) EnqueueEmailAndCloseNotification(ctx context.Context, to, subject, body, token string) error {
 	return RunInTx(ctx, s.DB, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw(
-			"INSERT INTO email_queue (id, to_addr, subject, body, max_attempts, notification_id) VALUES (?, ?, ?, ?, 5, ?)",
-			newID(), to, subject, body, token,
-		).Exec(ctx); err != nil {
-			return err
+		// With no one to tell (a keyless trial has no email) the
+		// notification is closed with nothing queued.
+		if to != "" {
+			if _, err := tx.NewRaw(
+				"INSERT INTO email_queue (id, to_addr, subject, body, max_attempts, notification_id) VALUES (?, ?, ?, ?, 5, ?)",
+				newID(), to, subject, body, token,
+			).Exec(ctx); err != nil {
+				return err
+			}
 		}
 		res, err := tx.NewRaw("UPDATE notifications SET sent_at = now() WHERE id = ? AND sent_at IS NULL", token).Exec(ctx)
 		if err != nil {
@@ -2278,15 +2299,17 @@ func (s *Store) RenewRefreshToken(ctx context.Context, tokenHash, newHash string
 // we want the token gone immediately rather than just revoked
 // (logout is explicit user intent — no need for reuse-detection
 // state to outlive it).
-func (s *Store) DeleteRefreshToken(ctx context.Context, tokenHash string) {
-	_, _ = s.DB.NewRaw("DELETE FROM refresh_tokens WHERE token_hash = ?", tokenHash).Exec(ctx)
+func (s *Store) DeleteRefreshToken(ctx context.Context, tokenHash string) error {
+	_, err := s.DB.NewRaw("DELETE FROM refresh_tokens WHERE token_hash = ?", tokenHash).Exec(ctx)
+	return err
 }
 
 // DeleteUserRefreshTokens wipes every refresh token for a user.
 // Called on reuse detection (security) and on user-requested
 // "log out everywhere".
-func (s *Store) DeleteUserRefreshTokens(ctx context.Context, userID string) {
-	_, _ = s.DB.NewRaw("DELETE FROM refresh_tokens WHERE user_id = ?", userID).Exec(ctx)
+func (s *Store) DeleteUserRefreshTokens(ctx context.Context, userID string) error {
+	_, err := s.DB.NewRaw("DELETE FROM refresh_tokens WHERE user_id = ?", userID).Exec(ctx)
+	return err
 }
 
 func (s *Store) CleanExpiredRefreshTokens(ctx context.Context) {
@@ -2301,6 +2324,42 @@ func (s *Store) CreateOTPCode(ctx context.Context, otp *model.OTPCode) error {
 	}
 	_, err := s.DB.NewInsert().Model(otp).Exec(ctx)
 	return err
+}
+
+// OTPCodesPerWindow is how many login codes one address may be sent in
+// the ten-minute window.
+const OTPCodesPerWindow = 3
+
+// CreateOTPCodeWithinLimit stores the code unless the address already has
+// OTPCodesPerWindow codes from the last ten minutes, and reports whether
+// it was stored. The count and the insert run under one per-address lock:
+// counted first and stored in a separate statement, a burst of parallel
+// requests all read a count under the limit and each stored a code.
+func (s *Store) CreateOTPCodeWithinLimit(ctx context.Context, otp *model.OTPCode) (bool, error) {
+	if otp.ID == "" {
+		otp.ID = newID()
+	}
+	stored := false
+	err := RunInTx(ctx, s.DB, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", "otp_send:"+otp.Email); err != nil {
+			return err
+		}
+		count, err := tx.NewSelect().Model((*model.OTPCode)(nil)).
+			Where("email = ? AND created_at > now() - interval '10 minutes'", otp.Email).
+			Count(ctx)
+		if err != nil {
+			return err
+		}
+		if count >= OTPCodesPerWindow {
+			return nil
+		}
+		if _, err := tx.NewInsert().Model(otp).Exec(ctx); err != nil {
+			return err
+		}
+		stored = true
+		return nil
+	})
+	return stored, err
 }
 
 func (s *Store) CountRecentOTPCodes(ctx context.Context, email string) (int, error) {
@@ -2927,6 +2986,12 @@ func (s *Store) activateWithinLimit(ctx context.Context, act *model.Activation, 
 		return fmt.Errorf("activation limit reached")
 	}
 
+	// A trial on a product with one trial per device takes the device's
+	// trial; a device whose trial went to another license is refused.
+	if err := claimTrialDeviceIn(ctx, tx, act.LicenseID, act.Identifier); err != nil {
+		return err
+	}
+
 	_, err = tx.NewInsert().Model(act).Exec(ctx)
 	if err != nil {
 		return err
@@ -2954,6 +3019,9 @@ type QueuedEmail struct {
 }
 
 func (s *Store) EnqueueEmail(ctx context.Context, to, subject, body string) error {
+	if to == "" {
+		return nil // no one to tell (a keyless trial has no email)
+	}
 	_, err := s.DB.NewRaw(
 		"INSERT INTO email_queue (id, to_addr, subject, body, max_attempts) VALUES (?, ?, ?, ?, 5)",
 		newID(), to, subject, body,

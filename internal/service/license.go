@@ -18,9 +18,12 @@ import (
 )
 
 // FailureTracker tracks failed authentication attempts for brute-force protection.
+//
+// Failures are counted per address and only age out with the window: a
+// success does not clear them. A caller holding one valid key could
+// otherwise verify it between guesses and never be locked out.
 type FailureTracker interface {
 	RecordFailure(key string)
-	RecordSuccess(key string)
 	IsBlocked(key string) (bool, time.Duration)
 }
 
@@ -36,11 +39,16 @@ type LicenseService struct {
 	failures   FailureTracker
 	webhook    *WebhookService
 	baseURL    string // public origin of THIS instance (e.g. https://license.deckshot.app), surfaced in response meta
+	// email sends the activation-limit notice; nil sends none.
+	email *EmailService
 }
 
 func NewLicenseService(s *store.Store, signingKey licenseSigningKey, logger *slog.Logger, failures FailureTracker, webhook *WebhookService, baseURL string) *LicenseService {
 	return &LicenseService{store: s, signingKey: signingKey, logger: logger, failures: failures, webhook: webhook, baseURL: baseURL}
 }
+
+// SetEmail attaches the email service, for the activation-limit notice.
+func (s *LicenseService) SetEmail(e *EmailService) { s.email = e }
 
 // SigningPublicKey returns the ed25519 public key that pairs with
 // the service's signing key. Exposed so handlers can serve it on
@@ -69,6 +77,8 @@ type ActivateResult struct {
 	LicenseID string         `json:"license_id"`
 	Token     string         `json:"token"`
 	Meta      map[string]any `json:"meta"`
+	// TrialExpiresAt is set by StartTrial (keyless trials).
+	TrialExpiresAt *time.Time `json:"trial_expires_at,omitempty"`
 }
 
 func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*ActivateResult, error) {
@@ -151,6 +161,10 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 		if errors.Is(err, store.ErrKeyRevoked) {
 			return nil, licenseNotFound()
 		}
+		if errors.Is(err, store.ErrTrialClaimExists) {
+			middleware.LicenseActivations.WithLabelValues(lic.ProductID, "failed").Inc()
+			return nil, trialAlreadyUsed()
+		}
 		if errors.Is(err, store.ErrDeviceHeld) {
 			return nil, apperr.Conflict("DEVICE_HELD",
 				"this device is activated with another key on this license; the license owner can remove it in the portal")
@@ -182,6 +196,9 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 		if err.Error() == "activation limit reached" {
 			middleware.LicenseActivations.WithLabelValues(lic.ProductID, "failed").Inc()
 			count, _ := s.store.CountActivations(ctx, lic.ID)
+			// Off the request path: the refused client is not kept
+			// waiting on webhook and mail bookkeeping.
+			go s.NotifyLimitReached(context.WithoutCancel(ctx), lic, seatID, max, count)
 			return nil, apperr.WithDetails(
 				apperr.Conflict("ACTIVATION_LIMIT", "maximum activations reached"),
 				map[string]any{"max": max, "current": count},
@@ -195,10 +212,6 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 		ActorType: "sdk", IPAddress: in.IPAddress,
 		Changes: map[string]any{"identifier": in.Identifier, "type": in.IdentifierType, "label": in.Label},
 	})
-
-	if s.failures != nil {
-		s.failures.RecordSuccess(middleware.FailureKeyIP(in.IPAddress))
-	}
 
 	s.logger.Info("license activated",
 		"license_id", lic.ID, "identifier", in.Identifier, "type", in.IdentifierType)
@@ -229,12 +242,16 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 // answered from here — and a plain 404 tells a client nothing about
 // the wall it has just walked into, so it comes straight back.
 func (s *LicenseService) recordFailure(ip string) *apperr.AppError {
-	if s.failures == nil {
+	return recordAddressFailure(s.failures, ip)
+}
+
+func recordAddressFailure(failures FailureTracker, ip string) *apperr.AppError {
+	if failures == nil {
 		return nil
 	}
 	key := middleware.FailureKeyIP(ip)
-	s.failures.RecordFailure(key)
-	if blocked, retryAfter := s.failures.IsBlocked(key); blocked {
+	failures.RecordFailure(key)
+	if blocked, retryAfter := failures.IsBlocked(key); blocked {
 		return lockedOut(retryAfter)
 	}
 	return nil
@@ -360,10 +377,6 @@ func (s *LicenseService) Verify(ctx context.Context, in VerifyInput) (*VerifyRes
 	}
 	_ = s.store.TouchActivation(ctx, act.ID)
 
-	if s.failures != nil {
-		s.failures.RecordSuccess(middleware.FailureKeyIP(in.IPAddress))
-	}
-
 	planName := ""
 	if lic.Plan != nil {
 		planName = lic.Plan.Name
@@ -475,10 +488,6 @@ func (s *LicenseService) Deactivate(ctx context.Context, in DeactivateInput) err
 			return licenseNotFound()
 		}
 		return apperr.Internal(err)
-	}
-
-	if s.failures != nil {
-		s.failures.RecordSuccess(middleware.FailureKeyIP(in.IPAddress))
 	}
 
 	s.store.Audit(ctx, &model.AuditLog{

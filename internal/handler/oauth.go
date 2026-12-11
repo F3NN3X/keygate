@@ -93,12 +93,21 @@ func (h *AuthHandler) Me(c *gin.Context) {
 
 func (h *AuthHandler) Logout(c *gin.Context) {
 	userID, _ := c.Get("user_id")
+	// A logout that could not revoke the refresh token is not a logout:
+	// the token would still renew the session. Answered 5xx with the
+	// cookies left in place, so the client says so and can try again.
 	if raw, err := c.Cookie("refresh_token"); err == nil && raw != "" {
-		h.Store.DeleteRefreshToken(c, hashToken(raw))
+		if err := h.Store.DeleteRefreshToken(c, hashToken(raw)); err != nil {
+			response.Internal(c, err)
+			return
+		}
 	}
 	// Delete user's other refresh tokens to fully invalidate session
 	if uid, ok := userID.(string); ok && uid != "" {
-		h.Store.DeleteUserRefreshTokens(c, uid)
+		if err := h.Store.DeleteUserRefreshTokens(c, uid); err != nil {
+			response.Internal(c, err)
+			return
+		}
 		h.Store.Audit(c, &model.AuditLog{
 			Entity: "session", EntityID: uid, Action: "logout",
 			ActorType: "user", ActorID: uid, IPAddress: c.ClientIP(),
@@ -133,7 +142,14 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 		// refresh_token for the user. Both parties (legit + attacker)
 		// lose their refresh capability; legit user has to re-auth
 		// from scratch.
-		h.Store.DeleteUserRefreshTokens(c, ren.Token.UserID)
+		//
+		// If the wipe fails, nothing is revoked: answer 5xx and keep the
+		// cookie, so the next attempt presents the reused token again
+		// and the wipe is tried again.
+		if err := h.Store.DeleteUserRefreshTokens(c, ren.Token.UserID); err != nil {
+			response.Internal(c, err)
+			return
+		}
 		slog.Warn("refresh token reuse detected — revoking all user tokens",
 			"user_id", ren.Token.UserID, "token_id", ren.Token.ID)
 		// Clear the cookie on the client so the next page load
@@ -165,12 +181,18 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 // refreshTokenTTL is how long a refresh token lives.
 const refreshTokenTTL = 30 * 24 * time.Hour
 
-func (h *AuthHandler) issueSession(c *gin.Context, user *model.User) {
-	h.issueSessionCookie(c, user)
+// issueSession signs user in: a refresh token, stored, then both
+// cookies. Nothing is set unless the token was stored: a session cookie
+// alone looks like a login and silently ends a day later.
+func (h *AuthHandler) issueSession(c *gin.Context, user *model.User) error {
 	rawRefresh := randomHex(32)
 	expiresAt := time.Now().Add(refreshTokenTTL)
-	_ = h.Store.CreateRefreshToken(c, user.ID, hashToken(rawRefresh), expiresAt)
+	if err := h.Store.CreateRefreshToken(c, user.ID, hashToken(rawRefresh), expiresAt); err != nil {
+		return err
+	}
+	h.issueSessionCookie(c, user)
 	h.setRefreshCookie(c, rawRefresh, expiresAt)
+	return nil
 }
 
 // setRefreshCookie sets the refresh cookie to a token expiring at expiresAt.
@@ -292,7 +314,10 @@ func (h *AuthHandler) DevLogin(c *gin.Context) {
 		return
 	}
 
-	h.issueSession(c, user)
+	if err := h.issueSession(c, user); err != nil {
+		response.Internal(c, err)
+		return
+	}
 	h.Store.Audit(c, &model.AuditLog{
 		Entity: "session", EntityID: user.ID, Action: "login",
 		ActorType: "dev_login", ActorID: user.ID, IPAddress: c.ClientIP(),
@@ -317,13 +342,33 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// AcceptInvite consumes a seat-invite token and, on success, ALSO
-// issues a session for the invitee. Reasoning: the plain token in
-// the email is proof of email ownership (we mailed it there), so
-// requiring the invitee to *separately* OTP themselves in after
-// clicking the link is theater — and bad UX. They'd hit /login and
-// have to round-trip through the same mailbox. By issuing a session
-// here, "click link → land in portal" is one step.
+// PreviewInvite shows what an invitation is for without accepting it,
+// so the invite page can ask the invitee to confirm. Mail scanners and
+// link previews open the page; only a person clicks Accept.
+func (h *AuthHandler) PreviewInvite(svc *service.SeatService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var req struct {
+			Token string `json:"token" binding:"required"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			response.BadRequest(c, "token is required")
+			return
+		}
+		res, err := svc.PreviewSeatInvite(c.Request.Context(), req.Token)
+		if err != nil {
+			writeAppErr(c, err)
+			return
+		}
+		response.OK(c, res)
+	}
+}
+
+// AcceptInvite consumes a seat-invite token: the invitee joins the
+// licence. It does not sign anyone in (issue #234). The link lives for
+// days in a mailbox that may be shared or forwarded, so whoever opens it
+// would otherwise get the whole account behind the address, other
+// licences and the admin panel included, on far weaker proof than a
+// sign-in code. The invitee signs in as usual, with a code.
 //
 // Service is provided as a parameter rather than as a field so we
 // don't have to widen AuthHandler's surface; main.go closes over it.
@@ -340,14 +385,6 @@ func (h *AuthHandler) AcceptInvite(svc *service.SeatService) gin.HandlerFunc {
 		if err != nil {
 			writeAppErr(c, err)
 			return
-		}
-		// Re-load the user so issueSession sees the canonical row
-		// (id + role + name). AcceptSeatInvite returned the user
-		// model but it was constructed inside the tx and may lack
-		// fields populated by triggers.
-		user, lerr := h.Store.FindUserByID(c, res.UserID)
-		if lerr == nil {
-			h.issueSession(c, user)
 		}
 		response.OK(c, res)
 	}

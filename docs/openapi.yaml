@@ -48,8 +48,8 @@ info:
 
     **Customers (portal session).** `/portal/*` and `POST
     /auth/logout` need a signed-in customer. A sign-in (`POST
-    /auth/otp/verify`, `POST /signup/{checkout_id}/verify`, `POST
-    /invites/accept`) sets two HttpOnly, SameSite=Lax cookies: `session`,
+    /auth/otp/verify`, `POST /signup/{checkout_id}/verify`) sets two
+    HttpOnly, SameSite=Lax cookies: `session`,
     a JWT valid for 24 hours, and `refresh_token`, valid for 30 days and
     sent only to `POST /auth/refresh`, which issues a new pair. The
     session JWT is also accepted as `Authorization: Bearer <jwt>`.
@@ -146,15 +146,18 @@ info:
     seconds: 60 for the per minute buckets, 3600 for the hourly
     code-sending bucket.
 
-    Failed `/license/activate`, `/license/verify` and
-    `/license/deactivate` calls (an unknown key, and for verify an
-    unusable license) are counted per IP. After `BF_MAX_FAILS` failures
-    (default 5) within 5 minutes the IP is locked out of all of
-    `/license/*` for `BF_LOCKOUT_SECONDS` (default 30), doubling on each
-    further lockout up to 30 minutes. The doubling is remembered until
-    30 minutes after the last lockout ends; a successful call from the
-    IP clears it. A locked out request answers `429 LOCKED_OUT` with
-    `Retry-After` and `details.retry_after` in seconds.
+    Failed `/license/activate`, `/license/verify`,
+    `/license/deactivate` and `/license/floating/checkout` calls (an
+    unknown key, and for verify and floating checkout any license
+    answered as `LICENSE_NOT_FOUND`) are counted per IP. The polling
+    endpoints are not counted. After `BF_MAX_FAILS` failures (default
+    5) within 5 minutes the IP is locked out of all of `/license/*` for
+    `BF_LOCKOUT_SECONDS` (default 30), doubling on each further lockout
+    up to 30 minutes. The doubling is remembered until 30 minutes after
+    the last lockout ends. A successful call does not clear the count:
+    failures only age out. A locked out request answers
+    `429 LOCKED_OUT` with `Retry-After` and `details.retry_after` in
+    seconds.
 
     ## Existence-oracle hardening
 
@@ -252,6 +255,67 @@ tags:
     description: Events Keygate posts to your webhook endpoints
 
 paths:
+  /trial/start:
+    post:
+      tags: [License]
+      summary: Start or restore a keyless device trial
+      description: |
+        Requires keyless trials to be enabled for the product. Calling it
+        again from the same device returns the same trial and end date.
+        The app never receives a license key, so this is also how it
+        renews its token; the `/license/*` endpoints that take a key are
+        not available to it. Compute the identifier from the machine at
+        every start; see docs/device-trials.md.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plan_id, identifier]
+              properties:
+                plan_id:
+                  type: string
+                  description: ID of an active, free, non-floating trial plan for at least one device, with self sign-up on, no update period and no fallback plan.
+                identifier:
+                  type: string
+                  maxLength: 256
+                  description: Device identifier, the same one the app sends to /license/activate.
+      responses:
+        "200":
+          description: The same body as `/license/activate`, plus `data.trial_expires_at`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ActivateResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [trial_expires_at]
+                        properties:
+                          trial_expires_at:
+                            type: string
+                            format: date-time
+        "400":
+          description: Invalid request.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`TRIAL_UNAVAILABLE`: the product or plan does not offer keyless trials."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: |
+            - `TRIAL_ALREADY_USED`: the trial ended or was suspended or revoked, or the device's trial went to another license
+            - `ACTIVATION_LIMIT`: the trial's license has no device slot left
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`FEATURE_NOT_AVAILABLE`: the product no longer supports device activation."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: Rate limit per IP address, or `LOCKED_OUT` after repeated failures.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /config:
     get:
       tags: [Site]
@@ -438,6 +502,7 @@ paths:
             - `ACTIVATION_LIMIT`: slots exhausted, `details: {"max": 3, "current": 3}`
             - `FLOATING_LICENSE`: the plan is floating; use floating checkout
             - `DEVICE_HELD`: a member's key on the device of another key on the license; the license owner can remove that device in the portal, after which the member activates it as their own
+            - `TRIAL_ALREADY_USED`: a free trial on a device whose trial of the product went to another license (one trial per device; see docs/device-trials.md)
             - `IDEMPOTENCY_IN_FLIGHT`: concurrent retry, try again (`Retry-After: 1`)
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "413":
@@ -613,6 +678,12 @@ paths:
         Returns the updated counter with remaining balance. A quota with
         `limit: 0` is unlimited and reports `remaining: -1`.
 
+        A quota whose stored value is not a whole number of 0 or more
+        (saved before values were checked, or written to the database
+        directly) is never read as unlimited: usage against it is refused
+        with `500` and nothing is counted, `/entitlements` reports the
+        feature off, and verify answers and offline tokens leave it out.
+
         A refused increment sends the `quota.exceeded` webhook, on every
         refused call. Crossing the warning threshold
         (`QUOTA_WARNING_THRESHOLD`) sends `quota.warning` once.
@@ -682,7 +753,9 @@ paths:
       description: |
         Returns current usage and remaining quota for a feature. A quota
         with `limit: 0` is unlimited and reports `remaining: -1`. Usage past a
-        limit that was lowered afterwards reports `remaining: 0`.
+        limit that was lowered afterwards reports `remaining: 0`. A quota
+        whose stored value cannot be read answers `500`, as
+        `/license/usage` does.
 
         Note that a feature without a quota entitlement answers `404
         QUOTA_NOT_FOUND` here, while `/license/usage` answers `400
@@ -783,6 +856,7 @@ paths:
           description: |
             - `FLOATING_LIMIT`: all sessions in use, `details: {"active": 5, "max": 5}`
             - `SESSION_HELD`: this machine's running session was checked out with another key on the license
+            - `TRIAL_ALREADY_USED`: a free trial on a device whose trial of the product went to another license (one trial per device)
             - `IDEMPOTENCY_IN_FLIGHT` (`Retry-After: 1`)
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "413":
@@ -1003,6 +1077,55 @@ paths:
           description: "`STORAGE_DISABLED`: storage not configured on this server"
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
+  /invites/preview:
+    post:
+      tags: [Seats]
+      summary: Look up a seat invite without accepting it (public, token-only)
+      description: |
+        Answers what an invite token is for, so the invite page can ask
+        the invitee to confirm before `POST /invites/accept`. Changes
+        nothing: mail scanners and link previews that open the invite
+        page do not use the invitation up.
+
+        A bad, used, expired or removed token, or a license not usable
+        now, answers the one opaque `404 SEAT_INVITE_INVALID`, as
+        accepting does. It does not check for a free seat; accepting
+        does. Shares the 60 requests/minute IP limit of
+        `POST /invites/accept`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                  description: 64-char hex token from the invite email
+      responses:
+        "200":
+          description: The invitation, still open
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+                  data:
+                    type: object
+                    properties:
+                      email: { type: string, format: email, description: The invitee's address, to sign in with }
+                      product_name: { type: string }
+        "400":
+          description: No token in the body
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: Invalid, expired, already-used, or removed token, or a license not usable now (`SEAT_INVITE_INVALID`)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
   /invites/accept:
     post:
       tags: [Seats]
@@ -1017,8 +1140,11 @@ paths:
         - Binds `seats.user_id` and stamps `accepted_at`
         - Clears `invite_token_hash` so the same token can't be
           replayed
-        - Issues a portal session cookie so the invitee lands in
-          the portal in one click
+
+        It does not sign anyone in: the link may have been forwarded or
+        opened from a shared mailbox, and a session would hand over the
+        whole account behind the address. The invitee then signs in with
+        a login code (`POST /auth/otp/send`).
 
         All failure modes (unknown / expired / removed / already
         accepted token, or a license not usable now: suspended, revoked
@@ -1050,7 +1176,7 @@ paths:
                   description: 64-char hex token from the invite email
       responses:
         "200":
-          description: "Invite accepted; `Set-Cookie: session=…` issued"
+          description: Invite accepted
           content:
             application/json:
               schema:
@@ -3131,7 +3257,13 @@ paths:
         - CookieAuth: []
       parameters:
         - { name: product_id, in: query, schema: { type: string, format: uuid } }
-        - { name: status, in: query, schema: { $ref: "#/components/schemas/LicenseStatus" } }
+        - name: status
+          in: query
+          description: A status, or `current` for the licenses that have not ended (every status but `expired`, `canceled` and `revoked`). Without it, every status.
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/LicenseStatus"
+              - { type: string, enum: [current] }
         - name: search
           in: query
           description: |
@@ -3308,7 +3440,13 @@ paths:
           in: query
           schema: { type: string, enum: [csv, json], default: csv }
         - { name: product_id, in: query, schema: { type: string, format: uuid } }
-        - { name: status, in: query, schema: { $ref: "#/components/schemas/LicenseStatus" } }
+        - name: status
+          in: query
+          description: A status, or `current` for the licenses that have not ended (every status but `expired`, `canceled` and `revoked`). Without it, every status.
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/LicenseStatus"
+              - { type: string, enum: [current] }
       responses:
         "200":
           description: The export file
@@ -5516,7 +5654,8 @@ webhooks:
         Sent when an admin or a `licenses:write` key creates a license, a
         Stripe checkout is fulfilled, or a visitor claims a license
         through self sign-up. Self sign-up adds `signup_source` and
-        `marketing_consent`.
+        `marketing_consent`. A keyless trial (`POST /trial/start`) has
+        `signup_source: keyless_trial` and an empty `email`.
       parameters:
         - $ref: "#/components/parameters/WebhookEventHeader"
         - $ref: "#/components/parameters/WebhookSignatureHeader"
@@ -5536,7 +5675,7 @@ webhooks:
                         license_id: { type: string, format: uuid }
                         email: { type: string }
                         plan_id: { type: string, format: uuid }
-                        signup_source: { type: string, enum: [self_signup] }
+                        signup_source: { type: string, enum: [self_signup, keyless_trial] }
                         marketing_consent: { type: boolean }
       responses:
         "200":
@@ -6058,6 +6197,147 @@ webhooks:
         "200":
           $ref: "#/components/responses/WebhookAck"
 
+  license.not_activated:
+    post:
+      tags: [Webhooks]
+      summary: A license was never activated
+      description: |
+        Sent 7 days after an active or trialing license was created, when no
+        device has activated it yet. Only for plans with a device allowance
+        (not floating plans, not plans that allow no devices). Keygate sends no email for it; it is there for an install to follow up
+        from its own tools. Sent once, and only while it is fresh: the moment
+        must have passed within the last 48 hours, so adding a webhook (or
+        upgrading) does not send one for every older license.
+      parameters:
+        - $ref: "#/components/parameters/WebhookEventHeader"
+        - $ref: "#/components/parameters/WebhookSignatureHeader"
+        - $ref: "#/components/parameters/WebhookDeliveryHeader"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/WebhookPayload"
+                - type: object
+                  properties:
+                    data:
+                      type: object
+                      properties:
+                        license_id: { type: string, format: uuid }
+                        email: { type: string }
+                        created_at: { type: string, format: date-time }
+                        days: { type: integer, description: "Days since the license was created." }
+      responses:
+        "200":
+          $ref: "#/components/responses/WebhookAck"
+
+  activation.went_quiet:
+    post:
+      tags: [Webhooks]
+      summary: A license stopped checking in
+      description: |
+        Sent when none of an active or trialing license's devices (not on a
+        floating plan) has checked
+        in for 30 days, or for the plan's `token_ttl_days` plus 7 when that is
+        longer (a client may work offline that long). Sent again if the license
+        comes back and goes quiet again. Keygate sends no email for it; it is there for an install to follow up
+        from its own tools. Sent once, and only while it is fresh: the moment
+        must have passed within the last 48 hours, so adding a webhook (or
+        upgrading) does not send one for every older license.
+      parameters:
+        - $ref: "#/components/parameters/WebhookEventHeader"
+        - $ref: "#/components/parameters/WebhookSignatureHeader"
+        - $ref: "#/components/parameters/WebhookDeliveryHeader"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/WebhookPayload"
+                - type: object
+                  properties:
+                    data:
+                      type: object
+                      properties:
+                        license_id: { type: string, format: uuid }
+                        email: { type: string }
+                        last_seen_at: { type: string, format: date-time, description: "The newest check-in of any device." }
+                        days: { type: integer, description: "The quiet period that applied." }
+      responses:
+        "200":
+          $ref: "#/components/responses/WebhookAck"
+
+  activation.limit_reached:
+    post:
+      tags: [Webhooks]
+      summary: A device was refused at the device limit
+      description: |
+        Sent when `POST /license/activate` answers `ACTIVATION_LIMIT`, at most
+        once per license a week (not for plans that allow no devices). When
+        a member's key was refused, `seat_id` names the member; `email` and
+        the customer email are the owner's, who manages the devices. The customer email for it
+        (`email_notify_activation_limit_reached`) is off until an admin turns it
+        on.
+      parameters:
+        - $ref: "#/components/parameters/WebhookEventHeader"
+        - $ref: "#/components/parameters/WebhookSignatureHeader"
+        - $ref: "#/components/parameters/WebhookDeliveryHeader"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/WebhookPayload"
+                - type: object
+                  properties:
+                    data:
+                      type: object
+                      properties:
+                        license_id: { type: string, format: uuid }
+                        email: { type: string }
+                        max: { type: integer }
+                        current: { type: integer }
+                        seat_id: { type: string, format: uuid, description: "Set when a member's key was refused." }
+      responses:
+        "200":
+          $ref: "#/components/responses/WebhookAck"
+
+  seat.invite_pending:
+    post:
+      tags: [Webhooks]
+      summary: A team invitation is still unanswered
+      description: |
+        Sent 3 days after a team invitation that is still open (not accepted,
+        removed or expired) on an active, trialing or past-due license, once
+        per invitation; sending it again starts over.
+        The email is the invitee's. Keygate sends no email for it; it is there for an install to follow up
+        from its own tools. Sent once, and only while it is fresh: the moment
+        must have passed within the last 48 hours, so adding a webhook (or
+        upgrading) does not send one for every older license.
+      parameters:
+        - $ref: "#/components/parameters/WebhookEventHeader"
+        - $ref: "#/components/parameters/WebhookSignatureHeader"
+        - $ref: "#/components/parameters/WebhookDeliveryHeader"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/WebhookPayload"
+                - type: object
+                  properties:
+                    data:
+                      type: object
+                      properties:
+                        license_id: { type: string, format: uuid }
+                        seat_id: { type: string, format: uuid }
+                        email: { type: string }
+                        invited_at: { type: string, format: date-time }
+                        invite_expires_at: { type: [string, "null"], format: date-time }
+      responses:
+        "200":
+          $ref: "#/components/responses/WebhookAck"
+
   plan.changed:
     post:
       tags: [Webhooks]
@@ -6361,7 +6641,10 @@ components:
       in: header
       name: X-Keygate-Delivery
       required: true
-      description: The delivery id. Retries of a delivery keep it; a manual resend gets a new one.
+      description: |
+        The delivery id. Retries of a delivery keep it; a manual resend
+        gets a new one. To deduplicate, use the body's `id`, which a
+        resend keeps; a delivery made by an older version has no `id`.
       schema: { type: string, format: uuid }
 
   responses:
@@ -6842,7 +7125,7 @@ components:
           type: string
           format: date-time
           description: A subscription change waits for payment until then; absent when none
-        signup_source: { type: string, enum: [self_signup] }
+        signup_source: { type: string, enum: [self_signup, keyless_trial] }
         signup_plan_id: { type: string, format: uuid }
         marketing_consent: { type: boolean }
         marketing_consent_at: { type: string, format: date-time }
@@ -7106,6 +7389,10 @@ components:
         - release.published
         - release.yanked
         - release.unyanked
+        - license.not_activated
+        - activation.went_quiet
+        - activation.limit_reached
+        - seat.invite_pending
 
     WebhookPayload:
       type: object
@@ -7128,10 +7415,28 @@ components:
         `WEBHOOK_MAX_ATTEMPTS` attempts (default 5) have been made; then
         it is marked `failed`. Redirects are followed up to 10 hops,
         each checked against the private address rules. Deliveries are
-        sent concurrently, so their order is not guaranteed. Retries keep
-        the `X-Keygate-Delivery` id; use it to deduplicate.
+        sent concurrently, so their order is not guaranteed.
+
+        Deduplicate on `id`, within each consumer: an event sent to
+        several endpoints carries the same `id` to each, so a store of
+        seen ids shared by separate consumers would have the first to
+        get it skip it for the rest. Retries and a manual resend both
+        carry the same body, `id` included, while a resend gets a new
+        `X-Keygate-Delivery`. A delivery made by an older version has no
+        `id`, in its retries and its resends alike: for one of those,
+        `X-Keygate-Delivery` still matches its own retries, but not a
+        resend.
       required: [event, timestamp, data]
       properties:
+        id:
+          type: string
+          format: uuid
+          description: |
+            The event's id, the same in every delivery of the event: to
+            each endpoint, in retries and in a manual resend. Absent
+            from a delivery made by a version before it was added,
+            including when that delivery is retried or resent after an
+            upgrade.
         event: { type: string, example: license.created }
         timestamp:
           type: string
@@ -7141,6 +7446,7 @@ components:
           type: object
           description: Event-specific fields; see each event
       example:
+        id: 7b3b5e0a-1c2d-4e6f-8a9b-0c1d2e3f4a5b
         event: license.created
         timestamp: "2026-10-23T08:15:00Z"
         data:

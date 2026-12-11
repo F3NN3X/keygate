@@ -285,10 +285,11 @@ func main() {
 		os.Exit(1)
 	}
 	licenseSvc := service.NewLicenseService(db, licenseSigningPriv, logger, bf, webhookSvc, cfg.BaseURL)
+	licenseSvc.SetEmail(emailSvc)
 	usageSvc := service.NewUsageService(db, webhookSvc, emailSvc, logger, cfg.QuotaWarningThreshold)
 	seatSvc := service.NewSeatService(db, webhookSvc, emailSvc, logger, cfg.BaseURL)
 	entitlementSvc := service.NewEntitlementService(db, logger)
-	floatingSvc := service.NewFloatingService(db, logger)
+	floatingSvc := service.NewFloatingService(db, logger, bf)
 
 	// ─── Release subsystem (storage + service) ───
 	// When STORAGE_* env vars aren't configured we fall back to a Disabled
@@ -648,33 +649,7 @@ func main() {
 		c.Next()
 	})
 
-	r.Use(func(c *gin.Context) {
-		if origin := c.GetHeader("Origin"); origin != "" {
-			if cfg.IsProduction() && origin != cfg.BaseURL {
-				if c.Request.Method == "OPTIONS" {
-					// Envelope, not an empty 403. A browser never
-					// reads a preflight body, but anything else that
-					// gets here does, and every other refusal in the
-					// API is shaped this way.
-					response.Err(c, http.StatusForbidden, "FORBIDDEN",
-						"origin not allowed")
-					c.Abort()
-					return
-				}
-				c.Next()
-				return
-			}
-			c.Header("Access-Control-Allow-Origin", origin)
-			c.Header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
-			c.Header("Access-Control-Allow-Headers", "Authorization,Content-Type")
-			c.Header("Access-Control-Allow-Credentials", "true")
-			if c.Request.Method == "OPTIONS" {
-				c.AbortWithStatus(http.StatusNoContent)
-				return
-			}
-		}
-		c.Next()
-	})
+	r.Use(corsMiddleware(cfg))
 
 	// After the attribution, security and CORS headers, so a body refused
 	// as too large is answered with them like any other response (AGPL v3
@@ -779,7 +754,9 @@ func main() {
 	// product's data.
 	//
 	// Defenses kept:
-	//   - LicenseBruteForceGuard — per-IP throttle on failed verifies
+	//   - LicenseBruteForceGuard — locks an IP out of /license/* after
+	//     repeated failed activate / verify / deactivate / floating
+	//     checkout calls
 	//   - RateLimitByIPScoped — per-route-family request cap (raised
 	//     because legitimate SDK clients poll on a timer). Every family
 	//     has its own bucket: SDK polling from an office NAT must not
@@ -819,11 +796,19 @@ func main() {
 		lic.POST("/download", releasePublicH.Download)
 	}
 
-	// Public invite acceptance — the token is proof of email
-	// ownership (we mailed it to the invitee), so no session auth
-	// is required, but we DO want rate limiting against token
-	// guessing. Live outside /license/* on purpose: this endpoint
-	// has nothing to do with the SDK identity.
+	// A keyless app renews its token here at every start, so it gets the
+	// license endpoints' budget (in its own bucket), not a sign-up's.
+	v1.POST("/trial/start", middleware.RateLimitByIPScoped("trial-start", licRateLimit, time.Minute), licenseH.StartTrial)
+
+	// Public invite preview and acceptance — the token is what was
+	// mailed to the invitee, so no session auth is required (and
+	// accepting starts none), but we DO want rate limiting against
+	// token guessing; both share one bucket. They live outside
+	// /license/* on purpose: they have nothing to do with the SDK
+	// identity.
+	v1.POST("/invites/preview",
+		middleware.RateLimitByIPScoped("invites", 60, time.Minute),
+		authH.PreviewInvite(seatSvc))
 	v1.POST("/invites/accept",
 		middleware.RateLimitByIPScoped("invites", 60, time.Minute),
 		authH.AcceptInvite(seatSvc))
@@ -1148,6 +1133,8 @@ func main() {
 		admin.GET("/products/:id", adminH.GetProduct)
 		admin.POST("/products", adminH.CreateProduct)
 		admin.PUT("/products/:id", adminH.UpdateProduct)
+		admin.GET("/products/:id/trial-claims", adminH.ListTrialClaims)
+		admin.POST("/products/:id/trial-claims/:claim_id/reset", adminH.ResetTrialClaim)
 		admin.DELETE("/products/:id", adminH.DeleteProduct)
 
 		admin.GET("/plans", adminH.ListPlans)

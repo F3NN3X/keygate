@@ -29,7 +29,8 @@ func (s *Store) ListWebhooks(ctx context.Context, productID, search string, p Pa
 		q = q.Where("webhook.product_id = ?", productID)
 	}
 	if search != "" {
-		q = q.Where("webhook.url ILIKE ?", "%"+search+"%")
+		term := "%" + escapeLike(search) + "%"
+		q = q.Where(`webhook.url ILIKE ? ESCAPE '\'`, term)
 	}
 	total, err := scanPage(ctx, q, p)
 	if err != nil {
@@ -53,8 +54,7 @@ func (s *Store) UpdateWebhook(ctx context.Context, w *model.Webhook, columns ...
 }
 
 func (s *Store) DeleteWebhook(ctx context.Context, id string) error {
-	_, err := s.DB.NewDelete().Model((*model.Webhook)(nil)).Where("id = ?", id).Exec(ctx)
-	return err
+	return deletedOne(s.DB.NewDelete().Model((*model.Webhook)(nil)).Where("id = ?", id).Exec(ctx))
 }
 
 func (s *Store) FindWebhooksForEvent(ctx context.Context, productID, event string) ([]*model.Webhook, error) {

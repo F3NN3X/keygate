@@ -32,7 +32,7 @@ import {
   portal,
   type Seat,
 } from "@/lib/api"
-import { cn, formatDate, statusColor } from "@/lib/utils"
+import { cn, formatDate, formatLicenseExpiry, statusColor } from "@/lib/utils"
 import { formatMoney, PendingChangeNotice, SubscriptionChangeDialog } from "./subscription-change"
 
 export default function PortalLicensesPage() {
@@ -120,6 +120,13 @@ function LicenseCard({ license: lic, renewalsEnabled }: { license: PortalLicense
   // seat it is the seats bought, not the plan's max_seats.
   const seatCap = lic.seat_limit ?? lic.plan?.max_seats ?? 0
   const activationCap = lic.activation_limit ?? lic.plan?.max_activations ?? 0
+  // What "in use" counts depends on the plan, as in the admin list. A
+  // floating plan holds its seats in its own table, so reading
+  // activations there reports an empty licence however full it is.
+  const devicesInUse =
+    lic.plan?.license_model === "floating"
+      ? (lic.active_session_count ?? 0)
+      : (lic.activation_count ?? lic.activations?.length ?? 0)
   const perSeat = !!lic.plan?.per_seat
   const hasMembers = (lic.seats ?? []).some((s) => !s.removed_at && s.email.toLowerCase() !== lic.email?.toLowerCase())
   const showSeats = (productType === "saas" || productType === "hybrid") && (seatCap !== 1 || hasMembers || perSeat)
@@ -226,14 +233,14 @@ function LicenseCard({ license: lic, renewalsEnabled }: { license: PortalLicense
           </div>
           <div>
             <p className="text-muted-foreground">{t("licenses.validUntil")}</p>
-            <p className="font-medium">{lic.valid_until ? formatDate(lic.valid_until) : t("licenses.perpetual")}</p>
+            <p className="font-medium">{formatLicenseExpiry(lic.valid_until, t)}</p>
           </div>
           {/* The count and cap are the team's: a member is told so, as
               the list below holds only their own devices. */}
           <div>
             <p className="text-muted-foreground">{t(isOwner ? "portal.devices" : "portal.teamDevices")}</p>
             <p className="font-medium">
-              {lic.activation_count ?? lic.activations?.length ?? 0} / {activationCap || "-"}
+              {devicesInUse} / {activationCap || "-"}
             </p>
           </div>
           {/* A member sees who has joined, not pending invitations, so
@@ -565,11 +572,25 @@ function ActivationsSection({ license }: { license: PortalLicense }) {
 // "true", a flag is off only at "false".
 const isSwitch = (ent: Entitlement) => ent.value_type === "bool" || ent.value_type === "flag"
 const switchedOn = (ent: Entitlement) => (ent.value_type === "flag" ? ent.value !== "false" : ent.value === "true")
+// A quota whose value is not a whole number from 0 up that the server
+// can hold (a 64-bit integer; saved before values were checked, or
+// written to the database directly) cannot be used: the server refuses
+// usage against it and reports it off. It is shown as unavailable, never
+// as unlimited.
+const INT64_MAX = 2n ** 63n - 1n
+const quotaReadable = (ent: Entitlement) => {
+  if (!/^[+-]?\d+$/.test(ent.value)) return false
+  const n = BigInt(ent.value)
+  return n >= 0n && n <= INT64_MAX
+}
 
 function EntitlementsSection({ entitlements }: { entitlements: Entitlement[] }) {
   const { t } = useI18n()
-  // A feature that is switched off is not one the license includes.
-  const included = entitlements.filter((ent) => !isSwitch(ent) || switchedOn(ent))
+  // A feature that is switched off is not one the license includes, nor
+  // a quota that cannot be used.
+  const included = entitlements.filter(
+    (ent) => (!isSwitch(ent) || switchedOn(ent)) && (ent.value_type !== "quota" || quotaReadable(ent)),
+  )
   if (included.length === 0) {
     return <p className="text-sm text-muted-foreground py-4 text-center">{t("portal.noEntitlements")}</p>
   }
@@ -1056,12 +1077,12 @@ function QuotaUsageSection({ license }: { license: PortalLicense }) {
   }
 
   if (quotaEntitlements.length === 0) {
-    return <p className="text-sm text-muted-foreground py-4 text-center">No quota-based features.</p>
+    return <p className="text-sm text-muted-foreground py-4 text-center">{t("portal.noQuotaFeatures")}</p>
   }
 
   return (
     <div className="space-y-4">
-      <p className="text-sm font-medium mb-2">Quota Usage</p>
+      <p className="text-sm font-medium mb-2">{t("portal.quotaUsage")}</p>
       {quotaEntitlements.map((ent) => (
         <QuotaBar key={ent.feature} entitlement={ent} licenseKey={license.license_key} />
       ))}
@@ -1071,10 +1092,21 @@ function QuotaUsageSection({ license }: { license: PortalLicense }) {
 
 function QuotaBar({ entitlement, licenseKey }: { entitlement: Entitlement; licenseKey: string }) {
   const { t } = useI18n()
+  const readable = quotaReadable(entitlement)
   const { data, isLoading } = useQuery({
     queryKey: ["portal", "quota", licenseKey, entitlement.feature],
     queryFn: () => portal.quotaStatus({ license_key: licenseKey, feature: entitlement.feature }),
+    enabled: readable,
   })
+
+  if (!readable) {
+    return (
+      <div className="flex items-center justify-between text-sm">
+        <span className="font-medium">{entitlement.feature}</span>
+        <span className="text-xs text-muted-foreground">{t("portal.quotaUnavailable")}</span>
+      </div>
+    )
+  }
 
   // The limit the server enforces; 0 means no limit, as it does there.
   const limit = data?.limit ?? (Number(entitlement.value) || 0)
@@ -1115,9 +1147,9 @@ function QuotaBar({ entitlement, licenseKey }: { entitlement: Entitlement; licen
   )
 }
 
+// A quota is a count of whatever its unit says (requests, seats, …),
+// never bytes: shown as it is, with the locale's grouping.
 function formatNumber(n: number): string {
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)} GB`
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} MB`
   return n.toLocaleString()
 }
 

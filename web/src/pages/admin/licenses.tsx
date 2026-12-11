@@ -17,7 +17,7 @@ import {
   Unlink,
 } from "lucide-react"
 import { useRef, useState } from "react"
-import { Link } from "react-router-dom"
+import { Link, useSearchParams } from "react-router-dom"
 import { CopyableId } from "@/components/copyable-id"
 import { PlanSelect } from "@/components/plan-select"
 import { ProductSelect } from "@/components/product-select"
@@ -59,12 +59,12 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { type TranslationKeys, useI18n } from "@/i18n"
 import { type AdminSeat, admin, errorCode, errorDetails, type License, type Plan, type UsageCounter } from "@/lib/api"
-import { formatDate, maskKey, statusColor } from "@/lib/utils"
+import { formatDate, formatLicenseExpiry, maskKey, statusColor } from "@/lib/utils"
 
 // A date picked in the expiry field means "valid through that whole
 // day" in the admin's local timezone, so the license dies at local
@@ -88,7 +88,9 @@ export default function LicensesPage() {
   const { t, locale } = useI18n()
   const qc = useQueryClient()
   const [productFilter, setProductFilter] = useState<string>("")
-  const [statusFilter, setStatusFilter] = useState<string>("")
+  // Ended licenses (expired, canceled, revoked) stay on record but out
+  // of the way: the list opens on the current ones. "" = every status.
+  const [statusFilter, setStatusFilter] = useState<string>("current")
   const [search, setSearch] = useState("")
   // Reordering reshuffles every page, so the sort state joins the
   // filters that send the pager back to page one.
@@ -115,7 +117,20 @@ export default function LicensesPage() {
   })
 
   const [creating, setCreating] = useState(false)
-  const [viewing, setViewing] = useState<string | null>(null)
+  // The open license lives in the URL (?id=), so the dashboard's links
+  // to a license, a reload and the back button all land on it.
+  const [params, setParams] = useSearchParams()
+  const viewing = params.get("id")
+  const setViewing = (id: string | null) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        if (id) next.set("id", id)
+        else next.delete("id")
+        return next
+      },
+      { replace: !id },
+    )
 
   const products = productsData?.products || []
   const { items: licenses, total, totalPages } = pg.from(data, data?.licenses)
@@ -197,12 +212,14 @@ export default function LicensesPage() {
             allLabel={t("filter.allProducts")}
             className="flex-1 sm:w-48 sm:flex-none"
           />
-          <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v === "all" ? "" : v)}>
+          <Select value={statusFilter || "all"} onValueChange={(v) => setStatusFilter(v === "all" ? "" : v)}>
             <SelectTrigger className="flex-1 sm:w-40 sm:flex-none">
-              <SelectValue placeholder={t("filter.allStatuses")} />
+              <SelectValue />
             </SelectTrigger>
             <SelectContent>
+              <SelectItem value="current">{t("filter.currentLicenses")}</SelectItem>
               <SelectItem value="all">{t("filter.allStatuses")}</SelectItem>
+              <SelectSeparator />
               {["active", "trialing", "past_due", "canceled", "expired", "suspended", "revoked"].map((s) => (
                 <SelectItem key={s} value={s}>
                   {t(`status.${s}` as TranslationKeys)}
@@ -246,10 +263,26 @@ export default function LicensesPage() {
                   </DataTableRow>
                 </DataTableHeader>
                 <DataTableBody>
-                  {licenses.length === 0 && <DataTableEmpty colSpan={9} message={t("licenses.empty")} />}
+                  {licenses.length === 0 && (
+                    <DataTableEmpty
+                      colSpan={9}
+                      message={t("licenses.empty")}
+                      action={
+                        // A license that is not in the filtered list may
+                        // still exist: one step to look everywhere.
+                        statusFilter && (
+                          <Button variant="outline" size="sm" onClick={() => setStatusFilter("")}>
+                            {t("filter.showAllStatuses")}
+                          </Button>
+                        )
+                      }
+                    />
+                  )}
                   {licenses.map((lic) => (
                     <DataTableRow key={lic.id}>
-                      <DataTableCell className="font-medium">{lic.email}</DataTableCell>
+                      <DataTableCell className="font-medium">
+                        {lic.email || <span className="text-muted-foreground">{t("licenses.noEmail")}</span>}
+                      </DataTableCell>
                       <DataTableCell>
                         <code className="text-xs bg-muted px-1.5 py-0.5 rounded whitespace-nowrap">
                           {maskKey(data?.license_key_hints?.[lic.id], data?.license_key_prefixes?.[lic.id])}
@@ -278,7 +311,7 @@ export default function LicensesPage() {
                         </Badge>
                       </DataTableCell>
                       <DataTableCell className="text-muted-foreground text-xs">
-                        {lic.valid_until ? formatDate(lic.valid_until) : t("licenses.perpetual")}
+                        {formatLicenseExpiry(lic.valid_until, t)}
                       </DataTableCell>
                       <DataTableCell className="text-muted-foreground text-xs">
                         {formatDate(lic.created_at)}
@@ -329,7 +362,7 @@ export default function LicensesPage() {
       )}
 
       {/* Detail */}
-      {viewing && <LicenseDetail id={viewing} onClose={() => setViewing(null)} />}
+      {viewing && <LicenseDetail key={viewing} id={viewing} onClose={() => setViewing(null)} />}
     </div>
   )
 }
@@ -446,7 +479,7 @@ function CreateLicenseDialog({
               <Input
                 type="date"
                 value={validUntil}
-                min={new Date().toISOString().slice(0, 10)}
+                min={localDateValue(new Date().toISOString())}
                 onChange={(e) => setValidUntil(e.target.value)}
               />
               <p className="text-xs text-muted-foreground">{t("licenses.validUntilHint")}</p>
@@ -493,7 +526,11 @@ function CreateLicenseDialog({
 function LicenseDetail({ id, onClose }: { id: string; onClose: () => void }) {
   const { t } = useI18n()
   const qc = useQueryClient()
-  const { data: lic, isLoading } = useQuery({
+  const {
+    data: lic,
+    isLoading,
+    error,
+  } = useQuery({
     queryKey: ["admin", "license", id],
     queryFn: () => admin.getLicense(id),
   })
@@ -654,7 +691,18 @@ function LicenseDetail({ id, onClose }: { id: string; onClose: () => void }) {
           <DialogDescription>{lic?.email}</DialogDescription>
           {lic && <CopyableId id={lic.id} />}
         </DialogHeader>
-        {isLoading || !lic ? (
+        {error && !lic ? (
+          // Opened from a link (?id=) to a license that is gone, or the
+          // read failed: say so rather than load forever.
+          <div role="alert" className="space-y-3 py-4">
+            <p className="text-sm text-destructive">
+              {errorCode(error) === "NOT_FOUND" ? t("licenses.notFound") : error.message}
+            </p>
+            <Button variant="outline" onClick={onClose}>
+              {t("common.close")}
+            </Button>
+          </div>
+        ) : isLoading || !lic ? (
           <div className="h-48 animate-pulse bg-muted rounded-lg" />
         ) : (
           <Tabs defaultValue="info" className="flex min-h-0 flex-1 flex-col">
@@ -725,7 +773,7 @@ function LicenseDetail({ id, onClose }: { id: string; onClose: () => void }) {
                     <p className="text-muted-foreground">{t("licenses.validUntil")}</p>
                     {editingValidUntil === null ? (
                       <div className="flex items-center gap-1 mt-1">
-                        <p>{lic.valid_until ? formatDate(lic.valid_until) : t("licenses.perpetual")}</p>
+                        <p>{formatLicenseExpiry(lic.valid_until, t)}</p>
                         {/* A subscription owns the expiry of the licence it
                           bills: editing it here would be overwritten on the
                           next renewal. A one-time purchase renews nothing,
@@ -869,6 +917,12 @@ function LicenseDetail({ id, onClose }: { id: string; onClose: () => void }) {
                   <div className="text-sm">
                     <p className="text-muted-foreground">{t("licenses.notes")}</p>
                     <p className="mt-1">{lic.notes}</p>
+                  </div>
+                )}
+                {lic.signup_source === "keyless_trial" && (
+                  <div className="text-sm">
+                    <p className="text-muted-foreground">{t("licenses.source")}</p>
+                    <p className="mt-1">{t("licenses.sourceKeylessTrial")}</p>
                   </div>
                 )}
                 {lic.signup_source === "self_signup" && (
@@ -1048,9 +1102,15 @@ function LicenseDetail({ id, onClose }: { id: string; onClose: () => void }) {
                   <>
                     <Separator />
                     <div>
+                      {/* What "in use" counts depends on the plan, as in
+                        the list row. A floating plan holds its seats in
+                        its own table and never writes activations. */}
                       <h3 className="font-semibold mb-3">
-                        {t("licenses.activations")} ({lic.activations?.length || 0} /{" "}
-                        {(lic.activation_limit ?? lic.plan?.max_activations) || "-"})
+                        {t("licenses.activations")} (
+                        {lic.plan?.license_model === "floating"
+                          ? (lic.active_session_count ?? 0)
+                          : lic.activations?.length || 0}{" "}
+                        / {(lic.activation_limit ?? lic.plan?.max_activations) || "-"})
                       </h3>
                       {lic.activations && lic.activations.length > 0 ? (
                         <DataTable>
@@ -1100,7 +1160,13 @@ function LicenseDetail({ id, onClose }: { id: string; onClose: () => void }) {
                           </DataTableBody>
                         </DataTable>
                       ) : (
-                        <p className="text-sm text-muted-foreground">{t("licenses.noActivations")}</p>
+                        <p className="text-sm text-muted-foreground">
+                          {t(
+                            lic.plan?.license_model === "floating"
+                              ? "licenses.floatingNotListed"
+                              : "licenses.noActivations",
+                          )}
+                        </p>
                       )}
                     </div>
                   </>

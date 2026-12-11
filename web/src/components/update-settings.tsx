@@ -109,7 +109,12 @@ export function UpdateSettingsDialog({
         ) : !product || product.id !== productId ? (
           <div className="flex-1 animate-pulse rounded-md bg-muted" />
         ) : (
-          <Tabs value={tab} onValueChange={(v) => setTab(v as SettingsTab)} className="flex min-h-0 flex-1 flex-col">
+          <Tabs
+            key={product.id}
+            value={tab}
+            onValueChange={(v) => setTab(v as SettingsTab)}
+            className="flex min-h-0 flex-1 flex-col"
+          >
             <TabsList className="grid w-full shrink-0 grid-cols-2 sm:grid-cols-4 h-auto">
               <TabsTrigger value="signing">{t("updateSettings.tabSigning")}</TabsTrigger>
               <TabsTrigger value="feeds">{t("updateSettings.tabFeeds")}</TabsTrigger>
@@ -794,11 +799,13 @@ function ActiveSigningKeyCard({
           {rich(t("updateSettings.tauriKeyHint"), { field: <code>pubkey</code> })}
         </PublicKeyField>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" asChild>
-            <a href={admin.publicKeyURL(productId)} download="public_key.pem">
-              <Download className="h-3.5 w-3.5 mr-1.5" />
-              {t("updateSettings.downloadPem")}
-            </a>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => admin.downloadPublicKey(productId).catch((e: Error) => showToast(e.message, "error"))}
+          >
+            <Download className="h-3.5 w-3.5 mr-1.5" />
+            {t("updateSettings.downloadPem")}
           </Button>
           <Button variant="outline" size="sm" onClick={onRotate}>
             <RotateCw className="h-3.5 w-3.5 mr-1.5" />

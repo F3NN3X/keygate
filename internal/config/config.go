@@ -65,9 +65,12 @@ type Config struct {
 	// sign-ups are open.
 	RateLimitOTPSend int
 
-	// Brute-force protection on /license/* — caps repeated bad license
-	// keys per IP. In tests these defaults are too tight, so they're
-	// configurable via env: BF_MAX_FAILS=5 / BF_LOCKOUT_SECONDS=30.
+	// Brute-force protection — caps repeated bad license keys per IP.
+	// Failures are counted on activate, verify, deactivate and floating
+	// checkout (not on the polling endpoints); a lockout turns the IP
+	// away from all of /license/*. In tests these defaults are too
+	// tight, so they're configurable via env: BF_MAX_FAILS=5 /
+	// BF_LOCKOUT_SECONDS=30.
 	BFMaxFails       int
 	BFLockoutSeconds int
 
@@ -315,6 +318,12 @@ func (c *Config) ValidateSecurityDefaults() (warnings []string, fatal []string) 
 		// behind TLS.
 		if !strings.HasPrefix(strings.ToLower(c.BaseURL), "https://") && !isLoopbackURL(c.BaseURL) {
 			warnings = append(warnings, "SECURITY: BASE_URL is not https — session cookies travel unprotected; put TLS in front of Keygate")
+		}
+		// Left at the default, it is not where anyone opens Keygate:
+		// links in emails point at it, and behind a proxy that rewrites
+		// Host the dashboard's writes are refused as cross-origin.
+		if isLoopbackURL(c.BaseURL) {
+			warnings = append(warnings, "BASE_URL points at this machine ("+c.BaseURL+"); set it to the address people open Keygate at")
 		}
 	}
 

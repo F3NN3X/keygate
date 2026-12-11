@@ -39,7 +39,8 @@ func (s *Store) ListProducts(ctx context.Context, search string, types []string,
 		q = q.Where("type IN (?)", bun.List(types))
 	}
 	if search != "" {
-		q = q.Where("name ILIKE ? OR slug ILIKE ?", "%"+search+"%", "%"+search+"%")
+		term := "%" + escapeLike(search) + "%"
+		q = q.Where(`name ILIKE ? ESCAPE '\' OR slug ILIKE ? ESCAPE '\'`, term, term)
 	}
 	total, err := scanPage(ctx, q, p)
 	if err != nil {
@@ -172,7 +173,8 @@ func (s *Store) ListPlans(ctx context.Context, productID, search string, p Page)
 		q = q.Where("plan.product_id = ?", productID)
 	}
 	if search != "" {
-		q = q.Where("plan.name ILIKE ? OR plan.slug ILIKE ?", "%"+search+"%", "%"+search+"%")
+		term := "%" + escapeLike(search) + "%"
+		q = q.Where(`plan.name ILIKE ? ESCAPE '\' OR plan.slug ILIKE ? ESCAPE '\'`, term, term)
 	}
 	total, err := scanPage(ctx, q, p)
 	if err != nil {
@@ -339,7 +341,8 @@ func (s *Store) ListAPIKeys(ctx context.Context, productID, search string, p Pag
 		q = q.Where("api_key.product_id = ?", productID)
 	}
 	if search != "" {
-		q = q.Where("api_key.name ILIKE ? OR api_key.prefix ILIKE ?", "%"+search+"%", "%"+search+"%")
+		term := "%" + escapeLike(search) + "%"
+		q = q.Where(`api_key.name ILIKE ? ESCAPE '\' OR api_key.prefix ILIKE ? ESCAPE '\'`, term, term)
 	}
 	total, err := scanPage(ctx, q, p)
 	if err != nil {
@@ -819,7 +822,7 @@ func (s *Store) MoveEndedTrialToFallback(ctx context.Context, id string, before 
 			}
 			return syncSubscriptionStatus(ctx, tx, lic.ID, model.StatusExpired)
 		}
-		if from.TrialFallbackPlanID == "" || lic.StripeSubscriptionID != "" {
+		if from.TrialFallbackPlanID == "" || lic.StripeSubscriptionID != "" || lic.SignupSource == model.SignupSourceKeyless {
 			return expire("")
 		}
 		// FOR SHARE: blocks an edit of the fallback (a new price, a
@@ -901,9 +904,7 @@ func (s *Store) ExportLicenses(ctx context.Context, productID, status string) ([
 	if productID != "" {
 		q = q.Where("license.product_id = ?", productID)
 	}
-	if status != "" {
-		q = q.Where("license.status = ?", status)
-	}
+	q = whereLicenseStatus(q, status)
 	err := q.Scan(ctx)
 	return out, err
 }
@@ -998,30 +999,49 @@ type Stats struct {
 func (s *Store) GetStats(ctx context.Context) (*Stats, error) {
 	stats := &Stats{ByStatus: make(map[string]int)}
 
-	stats.TotalLicenses, _ = s.DB.NewSelect().Model((*model.License)(nil)).Count(ctx)
-	stats.ActiveLicenses, _ = s.DB.NewSelect().Model((*model.License)(nil)).Where("status = 'active'").Count(ctx)
-	stats.TotalActivations, _ = s.DB.NewSelect().Model((*model.Activation)(nil)).Count(ctx)
-	stats.TotalProducts, _ = s.DB.NewSelect().Model((*model.Product)(nil)).Count(ctx)
-	stats.TotalSeats, _ = s.DB.NewSelect().Model((*model.Seat)(nil)).Where("removed_at IS NULL").Count(ctx)
-	stats.TotalUsageEvents, _ = s.DB.NewSelect().Model((*model.UsageEvent)(nil)).Count(ctx)
-	stats.TotalWebhooks, _ = s.DB.NewSelect().Model((*model.Webhook)(nil)).Where("active = true").Count(ctx)
+	var err error
+	if stats.TotalLicenses, err = s.DB.NewSelect().Model((*model.License)(nil)).Count(ctx); err != nil {
+		return nil, fmt.Errorf("count licenses: %w", err)
+	}
+	if stats.ActiveLicenses, err = s.DB.NewSelect().Model((*model.License)(nil)).Where("status = 'active'").Count(ctx); err != nil {
+		return nil, fmt.Errorf("count active licenses: %w", err)
+	}
+	if stats.TotalActivations, err = s.DB.NewSelect().Model((*model.Activation)(nil)).Count(ctx); err != nil {
+		return nil, fmt.Errorf("count activations: %w", err)
+	}
+	if stats.TotalProducts, err = s.DB.NewSelect().Model((*model.Product)(nil)).Count(ctx); err != nil {
+		return nil, fmt.Errorf("count products: %w", err)
+	}
+	if stats.TotalSeats, err = s.DB.NewSelect().Model((*model.Seat)(nil)).Where("removed_at IS NULL").Count(ctx); err != nil {
+		return nil, fmt.Errorf("count seats: %w", err)
+	}
+	if stats.TotalUsageEvents, err = s.DB.NewSelect().Model((*model.UsageEvent)(nil)).Count(ctx); err != nil {
+		return nil, fmt.Errorf("count usage events: %w", err)
+	}
+	if stats.TotalWebhooks, err = s.DB.NewSelect().Model((*model.Webhook)(nil)).Where("active = true").Count(ctx); err != nil {
+		return nil, fmt.Errorf("count webhooks: %w", err)
+	}
 
 	type statusCount struct {
 		Status string `bun:"status"`
 		Count  int    `bun:"count"`
 	}
 	var counts []statusCount
-	_ = s.DB.NewSelect().Model((*model.License)(nil)).
+	if err := s.DB.NewSelect().Model((*model.License)(nil)).
 		ColumnExpr("status, count(*) as count").
-		Group("status").Scan(ctx, &counts)
+		Group("status").Scan(ctx, &counts); err != nil {
+		return nil, fmt.Errorf("count licenses by status: %w", err)
+	}
 	for _, c := range counts {
 		stats.ByStatus[c.Status] = c.Count
 	}
 
 	var recent []*model.License
-	_ = s.DB.NewSelect().Model(&recent).
+	if err := s.DB.NewSelect().Model(&recent).
 		Relation("Product").Relation("Plan").
-		OrderExpr("license.created_at DESC").Limit(10).Scan(ctx)
+		OrderExpr("license.created_at DESC").Limit(10).Scan(ctx); err != nil {
+		return nil, fmt.Errorf("list recent licenses: %w", err)
+	}
 	stats.RecentLicenses = recent
 
 	return stats, nil
@@ -1033,7 +1053,8 @@ func (s *Store) GetStats(ctx context.Context) (*Stats, error) {
 func (s *Store) ListUsers(ctx context.Context, search string, offset, limit int) ([]*model.User, int, error) {
 	q := s.DB.NewSelect().Model((*model.User)(nil)).Where("role = 'user'")
 	if search != "" {
-		q = q.Where("(email ILIKE ? OR name ILIKE ?)", "%"+search+"%", "%"+search+"%")
+		term := "%" + escapeLike(search) + "%"
+		q = q.Where(`(email ILIKE ? ESCAPE '\' OR name ILIKE ? ESCAPE '\')`, term, term)
 	}
 	total, err := q.Count(ctx)
 	if err != nil {

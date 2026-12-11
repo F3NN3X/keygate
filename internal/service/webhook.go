@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/net/http/httpproxy"
 	"golang.org/x/net/idna"
 
@@ -476,7 +478,12 @@ func (s *WebhookService) DispatchWithLog(ctx context.Context, productID, event s
 		return nil
 	}
 
+	// One id per event, shared by every webhook it goes to. It is part of
+	// the stored payload, so retries and a manual resend (which replays
+	// the payload) carry it unchanged, while X-Keygate-Delivery is new on
+	// a resend: it is what a receiver dedupes on.
 	payload := map[string]any{
+		"id":        uuid.NewString(),
 		"event":     event,
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
 		"data":      data,
@@ -517,6 +524,9 @@ func (s *WebhookService) DeliverTest(ctx context.Context, wh *model.Webhook) (*m
 		Status:    "pending",
 		NextRetry: s.inflightHoldOff(),
 		Payload: map[string]any{
+			// Shaped like a real event, id included, so a receiver
+			// that checks for it accepts the test.
+			"id":        uuid.NewString(),
 			"event":     "webhook.test",
 			"timestamp": time.Now().UTC().Format(time.RFC3339),
 			"data": map[string]any{
@@ -688,6 +698,13 @@ func (s *WebhookService) ProcessRetries(ctx context.Context) {
 	}
 	for _, d := range deliveries {
 		wh, err := s.store.FindWebhookByID(ctx, d.WebhookID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			// Unknown whether it is still there and enabled. Nothing is
+			// lost by waiting: the claim lapses and a later pass tries
+			// it again.
+			s.logger.Error("webhook retry: could not load the webhook; leaving it for later", "delivery_id", d.ID, "error", err)
+			continue
+		}
 		if err != nil || !wh.Active {
 			// Webhook gone or disabled: nothing will ever accept this
 			// delivery, so stop re-listing it every tick.

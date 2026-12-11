@@ -315,6 +315,29 @@ func (s *Store) AddSeatWithinLimit(ctx context.Context, seat *model.Seat, maxSea
 	return SeatCreated, nil, tx.Commit()
 }
 
+// FindOpenSeatInvite returns the invitation a token names while it can
+// still be accepted (not accepted, removed or expired). It changes
+// nothing: the invite page shows what is being accepted before the
+// invitee confirms. ErrSeatInviteInvalid otherwise.
+func (s *Store) FindOpenSeatInvite(ctx context.Context, plainToken string) (*model.Seat, error) {
+	if plainToken == "" {
+		return nil, ErrSeatInviteInvalid
+	}
+	seat := new(model.Seat)
+	err := s.DB.NewSelect().Model(seat).
+		Where("invite_token_hash = ?", HashSeatInviteToken(plainToken)).
+		Where("removed_at IS NULL AND accepted_at IS NULL").
+		Where("invite_expires_at > now()").
+		Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrSeatInviteInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+	return seat, nil
+}
+
 // AcceptSeatInvite consumes a plain invite token. Atomically:
 //
 //   - looks up the seat by SHA256(plain)
@@ -545,8 +568,16 @@ func (s *Store) ListSeats(ctx context.Context, licenseID string, p Page) ([]*mod
 // are refused, but the license email can change afterwards (a Stripe
 // customer's new address) to that of an existing member, who would
 // otherwise count twice, once as the owner and once as a member.
+//
+// An invite that expired without being accepted holds nothing: nothing
+// ever sweeps those rows away (removed_at stays NULL), so counting them
+// here would let a handful of unanswered invites permanently occupy a
+// license's seats, refusing new invites the owner has every right to
+// send. Only a *pending* invite still within its window, or an already
+// accepted seat, counts.
 const memberSeatsSQL = `SELECT COUNT(*) FROM seats s JOIN licenses l ON l.id = s.license_id
-	WHERE s.license_id = ? AND s.removed_at IS NULL AND lower(s.email) <> lower(l.email)`
+	WHERE s.license_id = ? AND s.removed_at IS NULL AND lower(s.email) <> lower(l.email)
+		AND (s.accepted_at IS NOT NULL OR s.invite_expires_at IS NULL OR s.invite_expires_at > now())`
 
 // CountLicensesOverSeatLimit returns how many licenses on the plan have
 // more people joined, the owner included, than maxSeats would allow:

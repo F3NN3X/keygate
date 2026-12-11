@@ -74,8 +74,10 @@ async function request<T>(path: string, opts?: RequestInit, retried = false): Pr
     }
   }
 
-  // Could not renew: redirect to login
-  if (res.status === 401 && !signup) {
+  // Could not renew: redirect to login. Only for calls a session would
+  // have carried: an auth call's 401 ("invalid or expired code") is its
+  // own answer and falls through to be shown as it is.
+  if (res.status === 401 && renewable) {
     // Don't redirect if already on login page or fetching auth state
     if (!window.location.pathname.startsWith("/login") && path !== "/portal/me") {
       window.location.href = "/login"
@@ -119,6 +121,28 @@ async function request<T>(path: string, opts?: RequestInit, retried = false): Pr
 
 function get<T>(path: string) {
   return request<T>(path)
+}
+
+// downloadFile saves what path answers as filename. A plain <a href>
+// skips the session renewal every other call gets, so a page left open
+// past the session's day saved the 401 error as the file. Here an
+// expired session is renewed once, and a failure is thrown, not saved.
+async function downloadFile(path: string, filename: string): Promise<void> {
+  const fetchIt = () => fetch(BASE + path, { credentials: "include" })
+  let res = await fetchIt()
+  if (res.status === 401 && (await refreshSession()) === "ok") res = await fetchIt()
+  if (!res.ok) {
+    const json = await res.json().catch(() => null)
+    throw new Error(json?.error?.message || `Download failed (${res.status})`)
+  }
+  const url = URL.createObjectURL(await res.blob())
+  const link = document.createElement("a")
+  link.href = url
+  link.download = filename
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 function post<T>(path: string, body?: unknown) {
   return request<T>(path, { method: "POST", body: body ? JSON.stringify(body) : undefined })
@@ -209,6 +233,8 @@ export const checkout = {
 // generic error so an attacker can't probe token validity; only a valid
 // invitation with no seat free says so (SEAT_LIMIT).
 export const invites = {
+  // Looks the invitation up without accepting it.
+  preview: (token: string) => post<{ email: string; product_name?: string }>("/invites/preview", { token }),
   accept: (token: string) =>
     post<{ user_id: string; email: string; license_id: string; product_name?: string; role: string }>(
       "/invites/accept",
@@ -331,6 +357,16 @@ function listQuery(params?: Record<string, string | number | undefined>) {
 
 export type Paged<T> = T & { total: number; limit: number; offset: number }
 
+// A device's use of its one trial of a product (one trial per device).
+// license_id is null once that license was deleted.
+export interface TrialClaim {
+  id: string
+  license_id: string | null
+  created_at: string
+  reset_at: string | null
+  reset_by: string | null
+}
+
 export const admin = {
   stats: () => get<Stats>("/admin/stats"),
 
@@ -347,6 +383,10 @@ export const admin = {
   }) => post<Product>("/admin/products", data),
   updateProduct: (id: string, data: Partial<Product>) => put<Product>(`/admin/products/${id}`, data),
   deleteProduct: (id: string) => del(`/admin/products/${id}`),
+  listTrialClaims: (productId: string, params?: { identifier?: string; limit?: number; offset?: number }) =>
+    get<Paged<{ claims: TrialClaim[] }>>(`/admin/products/${productId}/trial-claims?${listQuery(params)}`),
+  resetTrialClaim: (productId: string, claimId: string) =>
+    post<{ reset: boolean }>(`/admin/products/${productId}/trial-claims/${claimId}/reset`),
 
   listPlans: (params?: { product_id?: string; search?: string; limit?: number; offset?: number }) =>
     get<Paged<{ plans: Plan[] }>>(`/admin/plans?${listQuery(params)}`),
@@ -640,7 +680,20 @@ export const admin = {
 
   // Email Templates
   getEmailTemplates: () =>
-    get<{ templates: Record<string, { custom: string; default: string }> }>("/admin/email-templates"),
+    get<{
+      templates: Record<
+        string,
+        {
+          custom: string
+          default: string
+          subject_custom: string
+          subject_default: string
+          group: string
+          variables: string[]
+        }
+      >
+      order: string[]
+    }>("/admin/email-templates"),
 
   // System
   getVersion: () => get<{ version: string; commit: string; build_date: string }>("/version"),
@@ -654,6 +707,8 @@ export const admin = {
       changelog?: string
       update_command?: string
       checked_at?: string
+      // Set when GitHub could not be asked; nothing else is known then.
+      error?: string
     }>("/admin/system/update-check"),
 
   // ─── Releases (industry-standard bundle model) ───
@@ -723,7 +778,8 @@ export const admin = {
       method: "DELETE",
       body: JSON.stringify({ note }),
     }),
-  publicKeyURL: (productId: string) => `${BASE}/admin/products/${productId}/signing-key/public.pem`,
+  downloadPublicKey: (productId: string) =>
+    downloadFile(`/admin/products/${productId}/signing-key/public.pem`, "public_key.pem"),
   tauriPublicKey: (productId: string) =>
     get<{ pubkey: string }>(`/admin/products/${productId}/signing-key/tauri-pubkey`),
 }
@@ -746,6 +802,9 @@ export interface Product {
   slug: string
   type: string
   license_prefix: string
+  device_trial_enforcement?: boolean
+  keyless_trials?: boolean
+  has_trial_history?: boolean
   minimum_supported_version?: string
   minimum_supported_message?: string
   require_signing: boolean
